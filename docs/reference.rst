@@ -225,11 +225,12 @@ AUTH_LDAP_PERMIT_EMPTY_PASSWORD
 
 Default: ``False``
 
-If ``False`` (the default), authentication with an empty password will fail
-immediately, without any LDAP communication. This is a secure default, as some
-LDAP servers are configured to allow binds to succeed with no password, perhaps
-at a reduced level of access. If you need to make use of this LDAP feature, you
-can change this setting to ``True``.
+If ``False`` (the default), authentication with an empty password will always
+fail. The backend still performs a dummy authentication against the directory,
+so the rejection can't be distinguished from a bad password by timing or log
+output. This is a secure default, as some LDAP servers are configured to allow
+binds to succeed with no password, perhaps at a reduced level of access. If you
+need to make use of this LDAP feature, you can change this setting to ``True``.
 
 
 .. setting:: AUTH_LDAP_REQUIRE_GROUP

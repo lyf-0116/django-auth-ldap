@@ -153,6 +153,13 @@ precaution against false positives,
 authentication attempt with an empty password. You can disable this behavior by
 setting :setting:`AUTH_LDAP_PERMIT_EMPTY_PASSWORD` to True.
 
+All failed authentications are deliberately indistinguishable from one another.
+Whether the username doesn't exist in the directory, the password is wrong, or
+the password is empty, the backend performs an equivalent bind against the
+directory (with fabricated credentials where necessary), reports the same
+generic failure, and logs the same message. This prevents user enumeration
+through timing side channels or leaked logs.
+
 By default, all LDAP operations are performed with the
 :setting:`AUTH_LDAP_BIND_DN` and :setting:`AUTH_LDAP_BIND_PASSWORD` credentials,
 not with the user's. Otherwise, the LDAP connection would be bound as the

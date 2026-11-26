@@ -43,7 +43,10 @@ Additional classes can be found in the config module next to this one.
 import copy
 import operator
 import pprint
+import random
 import re
+import secrets
+import time
 import warnings
 from functools import reduce
 
@@ -63,6 +66,27 @@ from .config import (
 )
 
 logger = _LDAPConfig.get_logger()
+
+
+# Upper bound, in seconds, of the random delay applied to every failed
+# authentication. The delay is randomized and bounded so that it neither
+# becomes a fingerprint of its own nor slows logins down noticeably.
+_AUTH_FAILURE_JITTER = 0.01
+
+# Failure reason used for all credential failures. Keeping a single message
+# prevents logs from revealing whether a username exists in the directory.
+_INVALID_CREDENTIALS_MESSAGE = "Invalid username or password."
+
+
+def _random_failure_delay():
+    """
+    Sleeps for a small random amount of time. Applied to every failed
+    authentication, this smears the response times of the different failure
+    paths so that residual timing differences (for example, a directory that
+    rejects a nonexistent DN faster than a bad password) are harder to
+    measure. A fixed delay would itself become a fingerprint.
+    """
+    time.sleep(random.uniform(0, _AUTH_FAILURE_JITTER))
 
 
 # Exported signals
@@ -168,12 +192,14 @@ class LDAPBackend:
         if username is None:
             return None
 
+        ldap_user = _LDAPUser(self, username=username.strip(), request=request)
         if password or self.settings.PERMIT_EMPTY_PASSWORD:
-            ldap_user = _LDAPUser(self, username=username.strip(), request=request)
             user = self.authenticate_ldap_user(ldap_user, password)
         else:
-            logger.debug("Rejecting empty password for %s", username)
-            user = None
+            # Reject the empty password, but go through an equivalent dummy
+            # authentication so the rejection can't be distinguished from a
+            # bad password by timing, logs, or failure counts.
+            user = ldap_user.reject_empty_password()
 
         return user
 
@@ -376,6 +402,7 @@ class _LDAPUser:
 
             user = self._user
         except self.AuthenticationFailed as e:
+            _random_failure_delay()
             logger.debug("Authentication failed for %s: %s", self._username, e)
         except ldap.LDAPError as e:
             _report_error(
@@ -390,6 +417,32 @@ class _LDAPUser:
             raise
 
         return user
+
+    def reject_empty_password(self):
+        """
+        Rejects an empty password. Performs the same directory operations as
+        a failed authentication so the rejection is indistinguishable from a
+        bad password in timing, logs, and directory-side failure counts. The
+        empty password itself is never used in a bind, as some directories
+        accept empty-password binds.
+        """
+        try:
+            self._load_user_dn()
+            self._bind_as_dummy()
+            raise self.AuthenticationFailed(_INVALID_CREDENTIALS_MESSAGE)
+        except self.AuthenticationFailed as e:
+            _random_failure_delay()
+            logger.debug("Authentication failed for %s: %s", self._username, e)
+        except ldap.LDAPError as e:
+            _report_error(
+                type(self.backend),
+                "authenticate",
+                self._user,
+                self._request,
+                e
+            )
+
+        return None
 
     def get_group_permissions(self):
         """
@@ -487,20 +540,57 @@ class _LDAPUser:
         AuthenticationFailed on failure.
         """
         if self.dn is None:
-            raise self.AuthenticationFailed("failed to map the username to a DN.")
+            # The username didn't map to a DN. Bind with fabricated
+            # credentials anyway so this failure is indistinguishable from a
+            # bad password, both in timing and in the directory's failure
+            # counts.
+            self._bind_as_dummy()
+            raise self.AuthenticationFailed(_INVALID_CREDENTIALS_MESSAGE)
 
         try:
             sticky = self.settings.BIND_AS_AUTHENTICATING_USER
 
             self._bind_as(self.dn, password, sticky=sticky)
         except ldap.INVALID_CREDENTIALS:
-            raise self.AuthenticationFailed("user DN/password rejected by LDAP server.")
+            raise self.AuthenticationFailed(_INVALID_CREDENTIALS_MESSAGE)
         if (
             self._using_simple_bind_mode()
             and sticky
             and self.settings.REFRESH_DN_ON_BIND
         ):
             self._user_dn = self._search_for_user_dn()
+
+    def _bind_as_dummy(self):
+        """
+        Binds to the LDAP server with fabricated credentials that are
+        guaranteed to be rejected. This keeps the failure paths equivalent:
+        every failed authentication performs a bind against the directory,
+        and directory-side failure counts see a bind attempt either way.
+        """
+        try:
+            self._bind_as(self._dummy_bind_dn(), secrets.token_hex(16), sticky=False)
+        except ldap.LDAPError:
+            pass
+
+    def _dummy_bind_dn(self):
+        """
+        Returns a syntactically valid DN that does not exist in the
+        directory, shaped like a real user DN where possible.
+        """
+        token = secrets.token_hex(8)
+
+        if self._using_simple_bind_mode():
+            return self.settings.USER_DN_TEMPLATE % {"user": token}
+
+        search = self.settings.USER_SEARCH
+        base_dn = getattr(search, "base_dn", None)
+        if base_dn is None:
+            searches = getattr(search, "searches", ())
+            base_dn = searches[0].base_dn if searches else ""
+
+        if base_dn:
+            return "cn={},{}".format(token, base_dn)
+        return "cn={}".format(token)
 
     def _load_user_attrs(self):
         if self.dn is not None:

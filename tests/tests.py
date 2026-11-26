@@ -349,7 +349,7 @@ class LDAPTest(TestCase):
         self.assertEqual(log2.msg, "Authentication failed for %s: %s")
         username, exc = log2.args
         self.assertEqual(username, "evil_alice")
-        self.assertEqual(exc.args, ("user DN/password rejected by LDAP server.",))
+        self.assertEqual(exc.args, ("Invalid username or password.",))
 
     def test_simple_bind_bad_password(self):
         self._init_settings(USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test")
@@ -463,6 +463,52 @@ class LDAPTest(TestCase):
         user = authenticate(username="alice", password="password")
 
         self.assertIsNone(user)
+
+    @spy_ldap("simple_bind_s")
+    def test_search_bind_no_user_dummy_bind(self, mock):
+        self._init_settings(
+            USER_SEARCH=LDAPSearch(
+                "ou=people,o=test", ldap.SCOPE_SUBTREE, "(uid=%(user)s)"
+            )
+        )
+
+        with self.assertLogs("django_auth_ldap", level=logging.DEBUG) as logs:
+            user = authenticate(username="impostor", password="password")
+
+        self.assertIsNone(user)
+
+        # A dummy bind with fabricated credentials follows the search, so the
+        # failure costs the same as a bad password: anonymous bind for the
+        # search, then the dummy bind.
+        self.assertEqual(mock.call_count, 2)
+        dummy_dn, dummy_password = mock.call_args[0]
+        self.assertTrue(dummy_dn)
+        self.assertTrue(dummy_password)
+
+        log = logs.records[-1]
+        self.assertEqual(log.msg, "Authentication failed for %s: %s")
+        username, exc = log.args
+        self.assertEqual(username, "impostor")
+        self.assertEqual(exc.args, ("Invalid username or password.",))
+
+    def test_search_bind_failures_indistinguishable(self):
+        self._init_settings(
+            USER_SEARCH=LDAPSearch(
+                "ou=people,o=test", ldap.SCOPE_SUBTREE, "(uid=%(user)s)"
+            )
+        )
+
+        with self.assertLogs("django_auth_ldap", level=logging.DEBUG) as no_user_logs:
+            self.assertIsNone(authenticate(username="impostor", password="password"))
+        with self.assertLogs("django_auth_ldap", level=logging.DEBUG) as bad_pw_logs:
+            self.assertIsNone(authenticate(username="alice", password="bogus"))
+
+        # An unknown username and a bad password produce the same sequence of
+        # log messages.
+        self.assertEqual(
+            [log.msg for log in no_user_logs.records],
+            [log.msg for log in bad_pw_logs.records],
+        )
 
     def test_search_bind_multiple_users(self):
         self._init_settings(
@@ -776,14 +822,17 @@ class LDAPTest(TestCase):
             exception=ANY,
         )
         self.assertEqual(
-            logs.output[-2],
+            logs.output[-3],
             "WARNING:django_auth_ldap:Caught LDAPError looking up user: "
             "LDAPError(0, 'Error')"
         )
+        self.assertTrue(
+            logs.output[-2].startswith("DEBUG:django_auth_ldap:Binding as cn=")
+        )
         self.assertEqual(
             logs.output[-1],
-            "DEBUG:django_auth_ldap:Authentication failed for alice: failed "
-            "to map the username to a DN.",
+            "DEBUG:django_auth_ldap:Authentication failed for alice: "
+            "Invalid username or password.",
         )
 
     def test_populate_signal_ldap_error(self):
@@ -1707,12 +1756,24 @@ class LDAPTest(TestCase):
             alice = authenticate(username="alice", password="")
 
         self.assertIsNone(alice)
-        mock.assert_not_called()
+
+        # The rejection goes through a dummy bind with fabricated credentials
+        # so it can't be distinguished from a bad password.
+        mock.assert_called_once()
+        bind_dn, bind_password = mock.call_args[0]
+        self.assertNotEqual(bind_dn, "uid=alice,ou=people,o=test")
+        self.assertTrue(bind_password)
 
         self.assertEqual(
-            [(log.levelname, log.msg, log.args) for log in logs.records],
-            [("DEBUG", "Rejecting empty password for %s", ("alice",))],
+            [(log.levelname, log.msg) for log in logs.records],
+            [
+                ("DEBUG", "Binding as %s"),
+                ("DEBUG", "Authentication failed for %s: %s"),
+            ],
         )
+        username, exc = logs.records[1].args
+        self.assertEqual(username, "alice")
+        self.assertEqual(exc.args, ("Invalid username or password.",))
 
     @spy_ldap("simple_bind_s")
     def test_permit_empty_password(self, mock):
