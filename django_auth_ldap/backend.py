@@ -65,6 +65,9 @@ from .config import (
 logger = _LDAPConfig.get_logger()
 
 
+_CACHE_MISS = object()
+
+
 # Exported signals
 
 # Allows clients to perform custom user population.
@@ -567,11 +570,22 @@ class _LDAPUser:
 
         if self.settings.CACHE_TIMEOUT > 0:
             cache_key = valid_cache_key(
-                "django_auth_ldap.user_dn.{}".format(self._username)
+                "django_auth_ldap.user_dn.{}.{}".format(
+                    self.settings.config_id, self._username
+                )
             )
-            return cache.get_or_set(
-                cache_key, _search_for_user, self.settings.CACHE_TIMEOUT
+            cached_dn = _get_cached_value(cache_key, self.settings.config_id)
+            if cached_dn is not _CACHE_MISS:
+                return cached_dn
+
+            user_dn = _search_for_user()
+            _set_cached_value(
+                cache_key,
+                self.settings.config_id,
+                user_dn,
+                self.settings.CACHE_TIMEOUT,
             )
+            return user_dn
         return _search_for_user()
 
     def _check_requirements(self):
@@ -1002,14 +1016,17 @@ class _LDAPUserGroups:
     def _load_cached_attr(self, attr_name):
         if self.settings.CACHE_TIMEOUT > 0:
             key = self._cache_key(attr_name)
-            value = cache.get(key)
-            setattr(self, attr_name, value)
+            value = _get_cached_value(key, self.settings.config_id)
+            if value is not _CACHE_MISS:
+                setattr(self, attr_name, value)
 
     def _cache_attr(self, attr_name):
         if self.settings.CACHE_TIMEOUT > 0:
             key = self._cache_key(attr_name)
             value = getattr(self, attr_name, None)
-            cache.set(key, value, self.settings.CACHE_TIMEOUT)
+            _set_cached_value(
+                key, self.settings.config_id, value, self.settings.CACHE_TIMEOUT
+            )
 
     def _cache_key(self, attr_name):
         """
@@ -1018,12 +1035,116 @@ class _LDAPUserGroups:
         """
         dn = self._ldap_user.dn
         return valid_cache_key(
-            "auth_ldap.{}.{}.{}".format(type(self).__name__, attr_name, dn)
+            "auth_ldap.{}.{}.{}.{}".format(
+                self.settings.config_id, type(self).__name__, attr_name, dn
+            )
         )
+
+
+def _get_cached_value(key, config_id):
+    """
+    Returns the cached value for this configuration, or _CACHE_MISS.
+
+    Values are tagged with their configuration ID so that a key collision
+    with another backend, including a value written by an older version,
+    can't leak data across configurations.
+    """
+    value = cache.get(key)
+    if (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and value[0] == config_id
+    ):
+        return value[1]
+
+    return _CACHE_MISS
+
+
+def _set_cached_value(key, config_id, value, timeout):
+    cache.set(key, (config_id, value), timeout)
+
+
+_MAX_CACHE_KEY_LENGTH = 250
+
+
+def _utf8_length(value):
+    return len(value.encode("utf-8"))
+
+
+def _truncate_utf8_prefix(value, limit):
+    if limit <= 0:
+        return ""
+    return value.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+
+
+def _truncate_utf8_suffix(value, limit):
+    if limit <= 0:
+        return ""
+    return value.encode("utf-8")[-limit:].decode("utf-8", errors="ignore")
+
+
+def _truncate_cache_segment(segment, limit):
+    if _utf8_length(segment) <= limit:
+        return segment
+    if limit <= 0:
+        return ""
+    if limit == 1:
+        return _truncate_utf8_prefix(segment, limit)
+
+    content_limit = limit - 1
+    head_limit = (content_limit + 1) // 2
+    tail_limit = content_limit - head_limit
+
+    return "{}{}{}".format(
+        _truncate_utf8_prefix(segment, head_limit),
+        "~",
+        _truncate_utf8_suffix(segment, tail_limit),
+    )
 
 
 def valid_cache_key(key):
     """
     Sanitizes a cache key for memcached.
+
+    Keys longer than the limit are truncated by segment instead of chopping
+    off their tails. Each dot-separated part keeps both its beginning and its
+    end, so deep DNs that differ only near the end remain distinct.
     """
-    return re.sub(r"\s+", "+", key)[:250]
+    key = re.sub(r"\s+", "+", key)
+    if _utf8_length(key) <= _MAX_CACHE_KEY_LENGTH:
+        return key
+
+    segments = key.split(".")
+    available = _MAX_CACHE_KEY_LENGTH - (len(segments) - 1)
+    if available < len(segments):
+        return _truncate_cache_segment(key, _MAX_CACHE_KEY_LENGTH)
+
+    limits = [None] * len(segments)
+    remaining_budget = available
+    remaining_indexes = list(range(len(segments)))
+
+    while remaining_indexes:
+        segment_limit = remaining_budget // len(remaining_indexes)
+        if segment_limit <= 0:
+            break
+
+        next_indexes = []
+        for index in remaining_indexes:
+            length = _utf8_length(segments[index])
+            if length <= segment_limit:
+                limits[index] = length
+                remaining_budget -= length
+            else:
+                next_indexes.append(index)
+
+        if len(next_indexes) == len(remaining_indexes):
+            for index in next_indexes:
+                limits[index] = segment_limit
+            break
+
+        remaining_indexes = next_indexes
+
+    return ".".join(
+        _truncate_cache_segment(segment, limit)
+        for segment, limit in zip(segments, limits)
+    )

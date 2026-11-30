@@ -41,7 +41,12 @@ from django.test import TestCase
 from django.test.client import RequestFactory
 from django.test.utils import override_settings
 
-from django_auth_ldap.backend import LDAPBackend, ldap_error, populate_user
+from django_auth_ldap.backend import (
+    LDAPBackend,
+    ldap_error,
+    populate_user,
+    valid_cache_key,
+)
 from django_auth_ldap.config import (
     GroupOfNamesType,
     LDAPGroupQuery,
@@ -1798,7 +1803,12 @@ class LDAPTest(TestCase):
         # Should have executed once per auth.
         self.assertEqual(mock.call_count, 2)
         # DN is not cached.
-        self.assertIsNone(cache.get("django_auth_ldap.user_dn.alice"))
+        cache_key = valid_cache_key(
+            "django_auth_ldap.user_dn.{}.alice".format(
+                get_backend().settings.config_id
+            )
+        )
+        self.assertIsNone(cache.get(cache_key))
 
     @spy_ldap("search_s")
     def test_dn_cached(self, mock):
@@ -1814,8 +1824,13 @@ class LDAPTest(TestCase):
         # Should have executed only once.
         self.assertEqual(mock.call_count, 1)
         # DN is cached.
+        cache_key = valid_cache_key(
+            "django_auth_ldap.user_dn.{}.alice".format(
+                get_backend().settings.config_id
+            )
+        )
         self.assertEqual(
-            cache.get("django_auth_ldap.user_dn.alice"), "uid=alice,ou=people,o=test"
+            cache.get(cache_key)[1], "uid=alice,ou=people,o=test"
         )
 
     #

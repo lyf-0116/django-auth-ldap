@@ -29,6 +29,7 @@ Please see the docstring on the backend module for more information, including
 notes on naming conventions.
 """
 
+import hashlib
 import logging
 import pprint
 
@@ -91,6 +92,35 @@ class LDAPSettings:
         for name, default in defaults.items():
             value = getattr(settings, prefix + name, default)
             setattr(self, name, value)
+
+        self._config_id = self._make_config_id()
+
+    @property
+    def config_id(self):
+        """
+        A stable identifier for this collection of settings.
+
+        Multiple backends may share a cache, even when their DNs and group
+        names look identical. The prefix and server URI distinguish their
+        cached values.
+        """
+        return self._config_id
+
+    def _make_config_id(self):
+        server_uri = self.SERVER_URI
+        if callable(server_uri):
+            target = getattr(server_uri, "__func__", server_uri)
+            parts = [
+                getattr(target, "__module__", ""),
+                getattr(target, "__qualname__", type(target).__qualname__),
+            ]
+            code = getattr(target, "__code__", None)
+            if code is not None:
+                parts.append(str(code.co_firstlineno))
+            server_uri = ":".join(parts)
+
+        identifier = "{}\0{}".format(self._prefix, server_uri)
+        return hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:32]
 
     def _name(self, suffix):
         return self._prefix + suffix
