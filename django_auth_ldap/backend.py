@@ -57,9 +57,11 @@ from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist
 from .config import (
     ConfigurationWarning,
     LDAPGroupQuery,
+    LDAPGroupType,
     LDAPSearch,
     LDAPSettings,
     _LDAPConfig,
+    normalize_dn,
 )
 
 logger = _LDAPConfig.get_logger()
@@ -585,7 +587,9 @@ class _LDAPUser:
     def _check_required_group(self):
         """
         Returns True if the group requirement (AUTH_LDAP_REQUIRE_GROUP) is
-        met. Always returns True if AUTH_LDAP_REQUIRE_GROUP is None.
+        met. Always returns True if AUTH_LDAP_REQUIRE_GROUP is None. An
+        unknown result is treated as an unmet requirement so that directory
+        errors fail closed.
         """
         required_group_dn = self.settings.REQUIRE_GROUP
 
@@ -593,7 +597,7 @@ class _LDAPUser:
             if not isinstance(required_group_dn, LDAPGroupQuery):
                 required_group_dn = LDAPGroupQuery(required_group_dn)
             result = required_group_dn.resolve(self)
-            if not result:
+            if result is not True:
                 raise self.AuthenticationFailed(
                     "user does not satisfy AUTH_LDAP_REQUIRE_GROUP"
                 )
@@ -603,13 +607,15 @@ class _LDAPUser:
     def _check_denied_group(self):
         """
         Returns True if the negative group requirement (AUTH_LDAP_DENY_GROUP)
-        is met. Always returns True if AUTH_LDAP_DENY_GROUP is None.
+        is met. Always returns True if AUTH_LDAP_DENY_GROUP is None. An
+        unknown membership result denies the user as well, since failing to
+        prove non-membership is not sufficient to allow authentication.
         """
         denied_group_dn = self.settings.DENY_GROUP
 
         if denied_group_dn is not None:
             is_member = self._get_groups().is_member_of(denied_group_dn)
-            if is_member:
+            if is_member is not False:
                 raise self.AuthenticationFailed(
                     "user does not satisfy AUTH_LDAP_DENY_GROUP"
                 )
@@ -957,35 +963,62 @@ class _LDAPUserGroups:
 
     def is_member_of(self, group_dn):
         """
-        Returns true if our user is a member of the given group.
+        Returns True if our user is a member of the given group, False if they
+        are definitely not a member, or None if membership could not be
+        determined.
         """
-        is_member = None
+        normalized_group_dn = normalize_dn(group_dn)
 
-        # Normalize the DN
-        group_dn = group_dn.lower()
+        # Group types without a membership shortcut always resolve through the
+        # full group list, which is authoritative: a miss there is definitive.
+        group_list_is_authoritative = type(
+            self._group_type
+        ).is_member is LDAPGroupType.is_member
 
         # If we have self._group_dns, we'll use it. Otherwise, we'll try to
         # avoid the cost of loading it.
-        if self._group_dns is None:
-            is_member = self._group_type.is_member(self._ldap_user, group_dn)
+        if self._group_dns is None and not group_list_is_authoritative:
+            is_member = self._group_type.is_member(
+                self._ldap_user, normalized_group_dn
+            )
+        else:
+            is_member = None
 
         if is_member is None:
-            is_member = group_dn in self.get_group_dns()
+            if normalized_group_dn in self._get_group_dn_keys():
+                is_member = True
+            elif group_list_is_authoritative:
+                is_member = False
 
-        membership = "" if is_member else " not"
-        logger.debug(f"%s is{membership} a member of %s", self._ldap_user.dn, group_dn)
+        if is_member is None:
+            membership = " membership unknown for"
+        else:
+            membership = "" if is_member else " not"
+        logger.debug(
+            f"%s is{membership} a member of %s",
+            self._ldap_user.dn,
+            normalized_group_dn,
+        )
 
         return is_member
 
     def get_group_dns(self):
         """
         Returns a (cached) set of the distinguished names in self._group_infos.
+        The original spelling returned by the directory is preserved.
         """
         if self._group_dns is None:
             group_infos = self._get_group_infos()
             self._group_dns = {group_info[0] for group_info in group_infos}
 
         return self._group_dns
+
+    def _get_group_dn_keys(self):
+        """
+        Returns a set of normalized distinguished names for case-insensitive
+        membership lookups.
+        """
+        return {normalize_dn(group_dn) for group_dn in self.get_group_dns()}
 
     def _get_group_infos(self):
         """

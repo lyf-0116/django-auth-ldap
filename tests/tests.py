@@ -41,7 +41,12 @@ from django.test import TestCase
 from django.test.client import RequestFactory
 from django.test.utils import override_settings
 
-from django_auth_ldap.backend import LDAPBackend, ldap_error, populate_user
+from django_auth_ldap.backend import (
+    LDAPBackend,
+    _LDAPUser,
+    ldap_error,
+    populate_user,
+)
 from django_auth_ldap.config import (
     GroupOfNamesType,
     LDAPGroupQuery,
@@ -1057,6 +1062,151 @@ class LDAPTest(TestCase):
         self.assertIsNone(alice)
         self.assertIsNotNone(bob)
 
+    def test_denied_group_case_insensitive_dn(self):
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            GROUP_SEARCH=LDAPSearch("ou=groups,o=test", ldap.SCOPE_SUBTREE),
+            GROUP_TYPE=MemberDNGroupType(member_attr="member"),
+            DENY_GROUP="CN=ACTIVE_GON,OU=GROUPS,O=TEST",
+        )
+
+        alice = authenticate(username="alice", password="password")
+        bob = authenticate(username="bob", password="password")
+
+        self.assertIsNone(alice)
+        self.assertIsNotNone(bob)
+
+    def test_require_group_case_insensitive_dn(self):
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            GROUP_SEARCH=LDAPSearch(
+                "ou=groups,o=test", ldap.SCOPE_SUBTREE, "(objectClass=groupOfNames)"
+            ),
+            GROUP_TYPE=MemberDNGroupType(member_attr="member"),
+            REQUIRE_GROUP="CN=ACTIVE_GON,OU=GROUPS,O=TEST",
+        )
+
+        alice = authenticate(username="alice", password="password")
+        bob = authenticate(username="bob", password="password")
+
+        self.assertIsNotNone(alice)
+        self.assertIsNone(bob)
+
+    def test_denied_group_unknown_membership_is_denied(self):
+        group_search = LDAPSearch("ou=groups,o=test", ldap.SCOPE_SUBTREE)
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            GROUP_SEARCH=group_search,
+            GROUP_TYPE=MemberDNGroupType(member_attr="member"),
+            DENY_GROUP="cn=active_gon,ou=groups,o=test",
+        )
+
+        original_execute = LDAPSearch.execute
+
+        def group_search_only(self, *args, **kwargs):
+            if self is group_search:
+                return []
+            return original_execute(self, *args, **kwargs)
+
+        with mock.patch.object(
+            ldap.ldapobject.SimpleLDAPObject,
+            "compare_s",
+            side_effect=ldap.LDAPError({"desc": "directory unavailable"}),
+        ), mock.patch.object(
+            LDAPSearch, "execute", autospec=True, side_effect=group_search_only
+        ):
+            alice = authenticate(username="alice", password="password")
+
+        # Membership cannot be proven false, so the user is denied.
+        self.assertIsNone(alice)
+
+    def test_require_group_unknown_membership_is_denied(self):
+        group_search = LDAPSearch(
+            "ou=groups,o=test", ldap.SCOPE_SUBTREE, "(objectClass=groupOfNames)"
+        )
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            GROUP_SEARCH=group_search,
+            GROUP_TYPE=MemberDNGroupType(member_attr="member"),
+            REQUIRE_GROUP="cn=active_gon,ou=groups,o=test",
+        )
+
+        original_execute = LDAPSearch.execute
+
+        def group_search_only(self, *args, **kwargs):
+            if self is group_search:
+                return []
+            return original_execute(self, *args, **kwargs)
+
+        with mock.patch.object(
+            ldap.ldapobject.SimpleLDAPObject,
+            "compare_s",
+            side_effect=ldap.LDAPError({"desc": "directory unavailable"}),
+        ), mock.patch.object(
+            LDAPSearch, "execute", autospec=True, side_effect=group_search_only
+        ):
+            alice = authenticate(username="alice", password="password")
+
+        # Membership cannot be proven true, so the requirement is unmet.
+        self.assertIsNone(alice)
+
+    def test_posix_require_group_unknown_membership_is_denied(self):
+        group_search = LDAPSearch(
+            "ou=groups,o=test", ldap.SCOPE_SUBTREE, "(objectClass=posixGroup)"
+        )
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            GROUP_SEARCH=group_search,
+            GROUP_TYPE=PosixGroupType(),
+            REQUIRE_GROUP="cn=active_px,ou=groups,o=test",
+        )
+
+        original_execute = LDAPSearch.execute
+
+        def group_search_only(self, *args, **kwargs):
+            if self is group_search:
+                return []
+            return original_execute(self, *args, **kwargs)
+
+        with mock.patch.object(
+            ldap.ldapobject.SimpleLDAPObject,
+            "compare_s",
+            side_effect=ldap.LDAPError({"desc": "directory unavailable"}),
+        ), mock.patch.object(
+            LDAPSearch, "execute", autospec=True, side_effect=group_search_only
+        ):
+            alice = authenticate(username="alice", password="password")
+
+        self.assertIsNone(alice)
+
+    def test_no_such_object_is_definite_non_member(self):
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            GROUP_SEARCH=LDAPSearch(
+                "ou=groups,o=test", ldap.SCOPE_SUBTREE, "(objectClass=groupOfNames)"
+            ),
+            GROUP_TYPE=MemberDNGroupType(member_attr="member"),
+            DENY_GROUP="cn=missing_gon,ou=groups,o=test",
+        )
+
+        group_type = MemberDNGroupType(member_attr="member")
+
+        with mock.patch.object(
+            ldap.ldapobject.SimpleLDAPObject,
+            "compare_s",
+            side_effect=ldap.NO_SUCH_OBJECT(),
+        ):
+            ldap_user = _LDAPUser(LDAPBackend(), username="bob")
+            self.assertIs(
+                group_type.is_member(ldap_user, "cn=missing_gon,ou=groups,o=test"),
+                False,
+            )
+
+            bob = authenticate(username="bob", password="password")
+
+        # The missing group proves bob is not a member, so he is allowed.
+        self.assertIsNotNone(bob)
+
     def test_group_dns(self):
         self._init_settings(
             USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
@@ -1074,6 +1224,39 @@ class LDAPTest(TestCase):
                 "cn=nested_gon,ou=groups,o=test",
             },
         )
+
+    def test_group_dns_keep_original_spelling_and_compare_normalized(self):
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            GROUP_SEARCH=LDAPSearch("ou=groups,o=test", ldap.SCOPE_SUBTREE),
+            GROUP_TYPE=NestedMemberDNGroupType(member_attr="member"),
+        )
+
+        group_infos = [
+            ("CN=Disabled,OU=Groups,O=Test", {"cn": ["Disabled"]}),
+            ("CN=Staff,OU=Groups,O=Test", {"cn": ["Staff"]}),
+        ]
+
+        with mock.patch.object(LDAPSearch, "execute", return_value=group_infos):
+            alice = authenticate(username="alice", password="password")
+            groups = alice.ldap_user._get_groups()
+
+            # The original spelling of the DNs is retained in the group set.
+            self.assertEqual(
+                alice.ldap_user.group_dns,
+                {"CN=Disabled,OU=Groups,O=Test", "CN=Staff,OU=Groups,O=Test"},
+            )
+            # Membership lookups compare the normalized forms.
+            self.assertIs(
+                groups.is_member_of("cn=disabled,ou=groups,o=test"), True
+            )
+            self.assertIs(
+                groups.is_member_of("CN=DISABLED,OU=GROUPS,O=TEST"), True
+            )
+            # The nested group type has no shortcut, so a miss is definitive.
+            self.assertIs(
+                groups.is_member_of("cn=missing,ou=groups,o=test"), False
+            )
 
     def test_group_names(self):
         self._init_settings(
@@ -1167,6 +1350,20 @@ class LDAPTest(TestCase):
         self.assertIs(alice.is_staff, True)
         self.assertIs(bob.is_active, False)
         self.assertIs(bob.is_staff, False)
+
+    def test_nested_dn_group_membership_case_insensitive_dn(self):
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            GROUP_SEARCH=LDAPSearch("ou=groups,o=test", ldap.SCOPE_SUBTREE),
+            GROUP_TYPE=NestedMemberDNGroupType(member_attr="member"),
+            REQUIRE_GROUP="CN=PARENT_GON,OU=GROUPS,O=TEST",
+        )
+
+        alice = authenticate(username="alice", password="password")
+        bob = authenticate(username="bob", password="password")
+
+        self.assertIsNotNone(alice)
+        self.assertIsNone(bob)
 
     def test_posix_missing_attributes(self):
         self._init_settings(
@@ -1854,3 +2051,38 @@ class CustomGroupType(PosixGroupType):
             name = None
 
         return name
+
+
+class LDAPGroupQueryTest(TestCase):
+    def _resolve(self, results_by_dn):
+        groups = mock.Mock()
+        groups.is_member_of.side_effect = lambda dn: results_by_dn[dn]
+
+        def resolve(query):
+            return query.resolve(ldap_user=None, groups=groups)
+
+        return resolve
+
+    def test_unknown_is_swallowed_by_definite_or_branch(self):
+        resolve = self._resolve({"a": None, "b": True})
+        query = LDAPGroupQuery("a") | LDAPGroupQuery("b")
+        self.assertIs(resolve(query), True)
+
+    def test_unknown_is_swallowed_by_definite_and_branch(self):
+        resolve = self._resolve({"a": None, "b": False})
+        query = LDAPGroupQuery("a") & LDAPGroupQuery("b")
+        self.assertIs(resolve(query), False)
+
+    def test_entirely_unknown_query_stays_unknown(self):
+        resolve = self._resolve({"a": None, "b": None})
+        self.assertIs(resolve(LDAPGroupQuery("a") | LDAPGroupQuery("b")), None)
+        self.assertIs(resolve(LDAPGroupQuery("a") & LDAPGroupQuery("b")), None)
+
+    def test_negation_preserves_unknown(self):
+        resolve = self._resolve({"a": None})
+        self.assertIs(resolve(~LDAPGroupQuery("a")), None)
+
+    def test_negation_inverts_definite_results(self):
+        resolve = self._resolve({"a": True, "b": False})
+        self.assertIs(resolve(~LDAPGroupQuery("a")), False)
+        self.assertIs(resolve(~LDAPGroupQuery("b")), True)

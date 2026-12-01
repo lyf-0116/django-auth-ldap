@@ -33,6 +33,7 @@ import logging
 import pprint
 
 import ldap
+import ldap.dn
 import ldap.filter
 from django.conf import settings
 from django.utils.tree import Node
@@ -133,6 +134,27 @@ class _LDAPConfig:
 
 # Our global logger
 logger = _LDAPConfig.get_logger()
+
+
+def normalize_dn(dn):
+    """
+    Returns a canonical representation of a distinguished name that can be
+    used for case-insensitive comparisons. The attribute types and values are
+    lowercased while the original spelling, spacing, and escaping of the DN are
+    otherwise preserved.
+    """
+    try:
+        rdn_sequence = ldap.dn.str2dn(dn)
+    except ldap.DECODING_ERROR:
+        return dn.lower()
+
+    rdn_sequence = [
+        [(attribute_type.lower(), value.lower(), flags)
+         for attribute_type, value, flags in rdn]
+        for rdn in rdn_sequence
+    ]
+
+    return ldap.dn.dn2str(rdn_sequence)
 
 
 class LDAPSearch:
@@ -281,9 +303,6 @@ class LDAPSearch:
         results = [r for r in results if r[0] is not None]
         results = _DeepStringCoder("utf-8").decode(results)
 
-        # The normal form of a DN is lower case.
-        results = [(r[0].lower(), r[1]) for r in results]
-
         result_dns = [result[0] for result in results]
         logger.debug(
             "search_s('%s', %s, '%s') returned %d objects: %s",
@@ -419,9 +438,19 @@ class LDAPGroupType:
         may return True or False. ldap_user is as above. group_dn is the
         distinguished name of the group in question.
 
-        The base implementation returns None, which means we don't have enough
-        information. The caller will have to call user_groups() instead and look
-        for group_dn in the results.
+        This returns one of three values:
+
+        - True if the user is definitely a member of the group,
+        - False if the user is definitely not a member,
+        - None if membership could not be determined, e.g. because the
+          directory raised an unexpected error.
+
+        Only a definitive absence, such as a missing group, yields False. Any
+        other LDAP error yields None, so that callers can fail closed instead
+        of treating the user as a non-member.
+
+        The base implementation always returns None, which means the caller
+        will call user_groups() instead and look for group_dn in the results.
         """
         return None
 
@@ -443,9 +472,9 @@ class LDAPGroupType:
         return name
 
 
-ALLOWED_LDAP_MEMBERSHIP_EXCEPTIONS = (
-    ldap.UNDEFINED_TYPE,  # Attribute does not exist in LDAP schema.
-    ldap.NO_SUCH_ATTRIBUTE,  # Attribute does not exist in the entry.
+# Exceptions that prove the user is not a member of the group. Any other
+# LDAP error leaves membership unknown rather than proving non-membership.
+NON_MEMBER_LDAP_EXCEPTIONS = (
     ldap.NO_SUCH_OBJECT,  # Group does not exist.
 )
 
@@ -488,24 +517,31 @@ class PosixGroupType(LDAPGroupType):
         Returns True if the group is the user's primary group or if the user is
         listed in the group's memberUid attribute.
         """
+
+        def compare(attribute, value):
+            try:
+                return bool(
+                    ldap_user.connection.compare_s(
+                        group_dn, attribute, value.encode()
+                    )
+                )
+            except NON_MEMBER_LDAP_EXCEPTIONS:
+                # The group does not exist, so the user is definitely not a
+                # member through this attribute.
+                return False
+
         try:
             user_uid = ldap_user.attrs["uid"][0]
 
-            try:
-                is_member = ldap_user.connection.compare_s(
-                    group_dn, "memberUid", user_uid.encode()
-                )
-            except ALLOWED_LDAP_MEMBERSHIP_EXCEPTIONS:
-                is_member = False
+            is_member = compare("memberUid", user_uid)
 
-            if not is_member:
-                try:
-                    user_gid = ldap_user.attrs["gidNumber"][0]
-                    is_member = ldap_user.connection.compare_s(
-                        group_dn, "gidNumber", user_gid.encode()
-                    )
-                except ALLOWED_LDAP_MEMBERSHIP_EXCEPTIONS:
-                    is_member = False
+            if is_member is False and "gidNumber" in ldap_user.attrs:
+                user_gid = ldap_user.attrs["gidNumber"][0]
+                gid_member = compare("gidNumber", user_gid)
+                # An unknown memberUid result only yields to a definite gid
+                # result; an unknown gid result stays unknown.
+                if gid_member is not False:
+                    is_member = gid_member
         except (KeyError, IndexError):
             is_member = False
 
@@ -536,14 +572,19 @@ class MemberDNGroupType(LDAPGroupType):
         return search.execute(ldap_user.connection)
 
     def is_member(self, ldap_user, group_dn):
+        """
+        Returns True if the user's DN is listed in the group's member
+        attribute, False if the group does not exist, or None if membership
+        could not be determined.
+        """
         try:
             result = ldap_user.connection.compare_s(
                 group_dn, self.member_attr, ldap_user.dn.encode()
             )
-        except ALLOWED_LDAP_MEMBERSHIP_EXCEPTIONS:
-            result = 0
+        except NON_MEMBER_LDAP_EXCEPTIONS:
+            return False
 
-        return result
+        return bool(result)
 
 
 class NestedMemberDNGroupType(LDAPGroupType):
@@ -567,23 +608,34 @@ class NestedMemberDNGroupType(LDAPGroupType):
         This searches for all of a user's groups from the bottom up. In other
         words, it returns the groups that the user belongs to, the groups that
         those groups belong to, etc. Circular references will be detected and
-        pruned.
+        pruned. DNs are compared by their normalized form, so spelling
+        differences in case do not defeat cycle detection or group lookups.
         """
-        group_info_map = {}  # Maps group_dn to group_info of groups we've found
-        member_dn_set = {ldap_user.dn}  # Member DNs to search with next
-        handled_dn_set = set()  # Member DNs that we've already searched with
+        # Maps normalized group DNs to the group_info structures we've found.
+        group_info_map = {}
+        # Member DNs to search with next, in their original spelling.
+        member_dn_set = {ldap_user.dn}
+        # Normalized member DNs that we've already searched with.
+        handled_dn_set = set()
 
         while len(member_dn_set) > 0:
             group_infos = self.find_groups_with_any_member(
                 member_dn_set, group_search, ldap_user.connection
             )
-            new_group_info_map = {info[0]: info for info in group_infos}
+            new_group_info_map = {
+                normalize_dn(info[0]): info for info in group_infos
+            }
             group_info_map.update(new_group_info_map)
-            handled_dn_set.update(member_dn_set)
+            handled_dn_set.update(normalize_dn(dn) for dn in member_dn_set)
 
             # Get ready for the next iteration. To avoid cycles, we make sure
             # never to search with the same member DN twice.
-            member_dn_set = set(new_group_info_map.keys()) - handled_dn_set
+            new_member_dns = set(new_group_info_map.keys()) - handled_dn_set
+            member_dn_set = {
+                info[0]
+                for normalized_dn, info in new_group_info_map.items()
+                if normalized_dn in new_member_dns
+            }
 
         return group_info_map.values()
 
@@ -730,23 +782,51 @@ class LDAPGroupQuery(Node):
 
         result = self.aggregator(self._resolve_children(ldap_user, groups))
         if self.negated:
-            result = not result
+            result = self._negate(result)
 
         return result
 
     @property
     def aggregator(self):
         """
-        Returns a function for aggregating a sequence of sub-results.
+        Returns a function for aggregating a sequence of tri-state sub-results
+        (True, False, or None). A None value means membership could not be
+        determined and is only swallowed by a definite result from another
+        branch. An entirely unknown query stays unknown.
         """
         if self.connector == self.AND:
-            aggregator = all
+            def aggregator(results):
+                result = True
+                for value in results:
+                    if value is False:
+                        return False
+                    if value is None:
+                        result = None
+                return result
         elif self.connector == self.OR:
-            aggregator = any
+            def aggregator(results):
+                result = False
+                for value in results:
+                    if value is True:
+                        return True
+                    if value is None:
+                        result = None
+                return result
         else:
             raise ValueError(self.connector)
 
         return aggregator
+
+    @staticmethod
+    def _negate(result):
+        """
+        Negates a tri-state result. An unknown result stays unknown: not
+        knowing whether a user is a member does not prove non-membership.
+        """
+        if result is None:
+            return None
+
+        return not result
 
     def _resolve_children(self, ldap_user, groups):
         """
